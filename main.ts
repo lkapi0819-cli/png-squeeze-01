@@ -346,7 +346,7 @@ function tryForm(width, height, form, best) {
 // several percent; keep whichever stream is smaller.
 function polish(best) {
   if (best.data.length <= 1200000) {
-    const z = optDeflate(best.data, 512);
+    const z = optDeflate(best.data, 640);
     const overhead = best.total - best.z.length;
     if (overhead + z.length < best.total) {
       return { total: overhead + z.length, form: best.form, data: best.data, z };
