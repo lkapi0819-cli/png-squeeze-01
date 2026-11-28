@@ -20,9 +20,14 @@ How it squeezes:
 - **Filtering**: every row is tried under all five PNG filters and the
   per-row winner is picked by MSAD (sum of absolute signed filtered bytes);
   fixed Paeth and fixed Up streams compete against the adaptive stream.
-- **Deflate**: zlib level 9 under the default and filtered strategies;
-  the smallest complete file wins. All choices depend only on the input
-  bytes, so two runs write identical output.
+- **Deflate**: zlib level 9 under the default and filtered strategies.
+  For filtered streams up to ~1.2 MB, a purpose-built optimal-parsing
+  encoder (`deflate.ts`: hash-chain match ranges cached per position,
+  a shortest-path DP over LZ77 tokens under a Huffman cost model,
+  length-limited package-merge Huffman codes, two model iterations)
+  usually beats zlib by several percent more; the smaller stream wins.
+  All choices depend only on the input bytes, so two runs write
+  identical output.
 
 Run locally:
 

@@ -10,6 +10,7 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { constants, deflateSync, inflateSync } from 'node:zlib';
+import { optDeflate } from './deflate.ts';
 
 // ---------- PNG primitives ----------
 const CRC_TABLE = (() => {
@@ -205,55 +206,42 @@ function samplesOf(rgba, ct) {
 }
 
 // ---------- filtering ----------
-// Filter one row with filter t into out; returns the MSAD cost (sum of the
-// absolute signed filtered bytes). MSAD tracks the entropy of the filtered
-// row closely on screenshots and is cheap enough to run for all five filters
-// on every row, which is what the adaptive choices below do.
+// Distinct-pair tracking for the "pairs" heuristic, which favours rows whose
+// byte bigrams a dictionary coder can reuse.
+const pairSeen = new Int32Array(65536);
+let pairStamp = 0;
+
+// Filter one row with filter t into out, returning [msad, pairs]: the MSAD
+// cost (sum of the absolute signed filtered bytes) and the number of
+// distinct adjacent byte pairs, both computed in the same pass. MSAD tracks
+// the entropy of the filtered row closely on screenshots, and both are cheap
+// enough to run for all five filters on every row.
 function filterRow(t, cur, prev, bpp, out) {
   const n = cur.length;
   let msad = 0;
-  if (t === 0) {
-    out.set(cur);
-    for (let i = 0; i < n; i++) { const v = cur[i]; msad += v < 128 ? v : 256 - v; }
-  } else if (t === 1) {
-    for (let i = 0; i < n; i++) {
-      const v = (cur[i] - (i >= bpp ? cur[i - bpp] : 0)) & 255;
-      out[i] = v; msad += v < 128 ? v : 256 - v;
-    }
-  } else if (t === 2) {
-    for (let i = 0; i < n; i++) {
-      const v = (cur[i] - (prev ? prev[i] : 0)) & 255;
-      out[i] = v; msad += v < 128 ? v : 256 - v;
-    }
-  } else if (t === 3) {
-    for (let i = 0; i < n; i++) {
-      const v = (cur[i] - (((i >= bpp ? cur[i - bpp] : 0) + (prev ? prev[i] : 0)) >> 1)) & 255;
-      out[i] = v; msad += v < 128 ? v : 256 - v;
-    }
-  } else {
-    for (let i = 0; i < n; i++) {
+  let pairs = 0;
+  const stamp = ++pairStamp;
+  if (t === 0) out.set(cur);
+  for (let i = 0; i < n; i++) {
+    let v;
+    if (t === 0) v = cur[i];
+    else if (t === 1) v = (cur[i] - (i >= bpp ? cur[i - bpp] : 0)) & 255;
+    else if (t === 2) v = (cur[i] - (prev ? prev[i] : 0)) & 255;
+    else if (t === 3) v = (cur[i] - (((i >= bpp ? cur[i - bpp] : 0) + (prev ? prev[i] : 0)) >> 1)) & 255;
+    else {
       const a = i >= bpp ? cur[i - bpp] : 0;
       const b = prev ? prev[i] : 0;
       const c = prev && i >= bpp ? prev[i - bpp] : 0;
-      const v = (cur[i] - paeth(a, b, c)) & 255;
-      out[i] = v; msad += v < 128 ? v : 256 - v;
+      v = (cur[i] - paeth(a, b, c)) & 255;
+    }
+    out[i] = v;
+    msad += v < 128 ? v : 256 - v;
+    if (i > 0) {
+      const p = (out[i - 1] << 8) | v;
+      if (pairSeen[p] !== stamp) { pairSeen[p] = stamp; pairs++; }
     }
   }
-  return msad;
-}
-
-// Distinct adjacent byte pairs in a filtered row: the "pairs" heuristic,
-// which favours rows whose byte bigrams a dictionary coder can reuse.
-const pairSeen = new Int32Array(65536);
-let pairStamp = 0;
-function pairsOf(row) {
-  pairStamp++;
-  let n = 0;
-  for (let i = 1; i < row.length; i++) {
-    const p = (row[i - 1] << 8) | row[i];
-    if (pairSeen[p] !== pairStamp) { pairSeen[p] = pairStamp; n++; }
-  }
-  return n;
+  return [msad, pairs];
 }
 
 // Build every candidate filtered stream for one form in a single pass:
@@ -274,11 +262,10 @@ function candidateStreams(samples, width, height, bpp) {
     let bestMsad = Infinity, tMsad = 0;
     let bestPairs = Infinity, tPairs = 0;
     for (let t = 0; t < 5; t++) {
-      const cost = filterRow(t, cur, prev, bpp, trials[t]);
+      const [cost, pc] = filterRow(t, cur, prev, bpp, trials[t]);
       fixed[t][at] = t;
       fixed[t].set(trials[t], at + 1);
       if (cost < bestMsad) { bestMsad = cost; tMsad = t; }
-      const pc = pairsOf(trials[t]);
       if (pc < bestPairs) { bestPairs = pc; tPairs = t; }
     }
     msadStream[at] = tMsad;
@@ -312,8 +299,13 @@ function paletteForm(rgba, colours, order) {
   const trns = transparent === 0 ? null : Uint8Array.from(entries.slice(0, transparent), (c) => c.rgba[3]);
   const n = rgba.length >>> 2;
   const indices = new Uint8Array(n);
+  let lastKey = -1, lastIdx = 0;
   for (let i = 0, d = 0; i < n; i++, d += 4) {
-    indices[i] = index.get((rgba[d] << 24) | (rgba[d + 1] << 16) | (rgba[d + 2] << 8) | rgba[d + 3]);
+    const key = (rgba[d] << 24) | (rgba[d + 1] << 16) | (rgba[d + 2] << 8) | rgba[d + 3];
+    if (key === lastKey) { indices[i] = lastIdx; continue; }
+    lastKey = key;
+    lastIdx = index.get(key);
+    indices[i] = lastIdx;
   }
   return { plte, trns, indices };
 }
@@ -333,13 +325,31 @@ function tryForm(width, height, form, best) {
   const streams = candidateStreams(form.samples, width, height, form.bpp);
   const screened = streams.map((data) => ({ data, len: deflateSync(data, SCREEN).length + overhead }));
   screened.sort((a, b) => a.len - b.len);
-  for (const cand of screened.slice(0, 2)) {
-    for (const opts of FINAL_OPTS) {
+  // Drop the losing streams' buffers before the level-9 trials so peak
+  // memory stays well inside the sandbox's 512 MB.
+  for (let i = 2; i < screened.length; i++) screened[i].data = null;
+  for (const [ci, cand] of screened.slice(0, 2).entries()) {
+    for (const [oi, opts] of FINAL_OPTS.entries()) {
+      if (ci === 1 && oi > 0) break; // second stream: default strategy only
       const z = deflateSync(cand.data, opts);
       const total = overhead + z.length;
       if (best === null || total < best.total) {
-        best = { total, form, z: new Uint8Array(z.buffer, z.byteOffset, z.length) };
+        best = { total, form, data: cand.data, z: new Uint8Array(z.buffer, z.byteOffset, z.length) };
       }
+    }
+  }
+  return best;
+}
+
+// For streams up to ~1.2 MB the optimal-parsing encoder in deflate.ts
+// (hash-chain DP with a Huffman cost model) usually beats zlib level 9 by
+// several percent; keep whichever stream is smaller.
+function polish(best) {
+  if (best.data.length <= 1200000) {
+    const z = optDeflate(best.data, 512);
+    const overhead = best.total - best.z.length;
+    if (overhead + z.length < best.total) {
+      return { total: overhead + z.length, form: best.form, data: best.data, z };
     }
   }
   return best;
@@ -354,7 +364,7 @@ function compress(rgba, width, height) {
       const form = { colourType: 3, bpp: 1, samples: p.indices, plte: p.plte, trns: p.trns };
       best = tryForm(width, height, form, best);
     }
-    if (!grey) return finish(width, height, best);
+    if (!grey) return finish(width, height, polish(best));
   }
   const key = opaque ? null : transparentKey(rgba, grey);
   let ct, trns = null;
@@ -368,7 +378,7 @@ function compress(rgba, width, height) {
   const bpp = { 0: 1, 2: 3, 4: 2, 6: 4 }[ct];
   const form = { colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns };
   best = tryForm(width, height, form, best);
-  return finish(width, height, best);
+  return finish(width, height, polish(best));
 }
 
 function finish(width, height, best) {
